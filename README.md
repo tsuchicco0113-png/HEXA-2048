@@ -22,7 +22,7 @@ M5Stack CardputerZero 用の 2048 パズル。**本体を傾けてタイルを�
 ## 入れ方
 
 ```sh
-git clone https://github.com/tsuchicco0113-png/hexa-2048.git ~/hexa2048
+git clone https://github.com/tsuchicco0113-png/HEXA-2048.git ~/hexa2048
 cd ~/hexa2048 && sh install.sh
 sudo reboot
 ```
