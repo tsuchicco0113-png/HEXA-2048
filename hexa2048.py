@@ -13,8 +13,9 @@
   G               傾きの校正をやり直す
   T               傾き操作 ON/OFF
   S               感度 (敏感 / 普通 / 鈍め)
+  ENTER / TAB     設定 (音 / 音量 / キャラ / お助けスキル / 傾き操作 / 感度 / 校正)
   V               音 ON/OFF (合体した数が大きいほど高い音)
-  K               キャラ切替 (ゴマエビちゃんの絵がある時)
+  K               キャラ切替 (ゴマエビちゃん / ドット絵ロボ / なし)
   U               1手戻す
   N               新しいゲーム
   ESC             終了 (盤面は保存され、次に続きから)
@@ -38,7 +39,7 @@ import time
 
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 LCD_W, LCD_H = 320, 170
 TOP_H, BOT_H = 18, 16
 BG, FG, SUB = (14, 16, 22), (235, 238, 245), (150, 158, 175)
@@ -192,6 +193,12 @@ UI_TEXT = [
     "スキルをやめました (ゲージはそのまま)", "BOMB! 1枚消しました", "タイルを選んでください",
     "入れ替える相手を選んで ENTER", "SWAP! 入れ替えました", "ピンチ!", "スキルで逆転", "単語を打つ", "N:新規  U:戻す",
     "…", "一番小さい数を消しました",
+    "設定", "音量", "キャラ", "ゴマエビちゃん", "ドット絵ロボ", "なし", "お助けスキル", "有り", "無し",
+    "傾き操作", "傾き感度", "傾きの校正", "ENTER で開始", "合体・スキル・詰みの効果音", "←→ で変える。変えると試しに鳴る",
+    "右に出るキャラ。ゴマエビちゃんは絵 (assets/mascot) を置くと選べる",
+    "無しにするとゲージとスキルが出ない。ふつうの 2048", "OFF にするとキーだけで動かす",
+    "何度傾けたら1手動くか", "持ち方を変えた時や、向きがずれる時に", "キャラなし", "お助けスキル なし",
+    "↑↓:選ぶ ←→/ENTER:変える 1-7:直接 ESC:戻る", "ENTER:設定 SPC:水平 U:戻す N:新規 ESC:終了",
 ]
 JP_TEST = "".join(sorted({ch for s in UI_TEXT for ch in s if ord(ch) > 0x7F}))
 _FONT_FILE = {}
@@ -609,9 +616,10 @@ class Sound:
     RATE = 22050
     MAJOR = [0, 2, 4, 5, 7, 9, 11]
 
-    def __init__(self, on=True):
+    def __init__(self, on=True, vol=70):
         import shutil
         self.on = on
+        self.vol = vol                          # 10〜100 (%)
         self.ok = shutil.which("aplay") is not None
         self.proc = None
         self._cache = {}
@@ -662,7 +670,8 @@ class Sound:
         except OSError:
             self.ok = False
             return
-        data, p = self._wav(samples), self.proc
+        k = (self.vol / 100) ** 1.5             # 耳に合わせて小さい側を細かく
+        data, p = self._wav([int(x * k) for x in samples]), self.proc
 
         def feed():
             try:
@@ -732,12 +741,32 @@ def load_mascot_png():
     return None, None
 
 
-class Mascot:
-    """表情: idle / happy / sweat / sad。絵が無ければ内蔵の六角ロボ (20x20 ドットを3倍)"""
+MASCOT_MODES = [("png", "ゴマエビちゃん"), ("bot", "ドット絵ロボ"), ("none", "なし")]
 
-    def __init__(self, use_png=True):
+
+class Mascot:
+    """表情: idle / happy / sweat / sad。mode = png (ゴマエビちゃんの絵) / bot (内蔵の六角ロボ) / none"""
+
+    def __init__(self, mode="png"):
         self.png, self.png_dir = load_mascot_png()
-        self.use_png = use_png and self.png is not None
+        self.mode = mode if mode in dict(MASCOT_MODES) else "png"
+
+    @property
+    def use_png(self):
+        return self.mode == "png" and self.png is not None
+
+    @property
+    def visible(self):
+        return self.mode != "none"
+
+    def modes(self):
+        """選べるモード (絵が無ければ png は出さない)"""
+        return [m for m, _ in MASCOT_MODES if m != "png" or self.png]
+
+    def label(self):
+        if self.mode == "png" and not self.png:
+            return "ドット絵ロボ"
+        return dict(MASCOT_MODES)[self.mode]
 
     def _bot(self, state, t):
         g = Image.new("RGBA", (20, 20), (0, 0, 0, 0))
@@ -855,8 +884,10 @@ class App:
         self.best = int(self.conf.get("best", 0))
         self.tilt_on = bool(self.conf.get("tilt_on", True))
         self.tilt = Tilt(self.conf.get("cal"), int(self.conf.get("sens", 1)) % len(SENS))
-        self.sound = Sound(bool(self.conf.get("sound", True)))
-        self.mascot = Mascot(bool(self.conf.get("mascot_png", True)))
+        self.sound = Sound(bool(self.conf.get("sound", True)), int(self.conf.get("volume", 70)))
+        mode = self.conf.get("mascot", "png" if self.conf.get("mascot_png", True) else "bot")
+        self.mascot = Mascot(mode)
+        self.assist = bool(self.conf.get("assist", True))
         self.gauge = int(self.conf.get("gauge", 0))
         self.game = Game()
         if not (self.conf.get("game") and self.game.load(self.conf["game"])):
@@ -881,8 +912,13 @@ class App:
     def save(self):
         self.conf.update({"best": self.best, "tilt_on": self.tilt_on, "sens": self.tilt.sens,
                           "cal": self.tilt.cal, "game": self.game.to_dict(), "gauge": self.gauge,
-                          "sound": self.sound.on, "mascot_png": self.mascot.use_png})
+                          "sound": self.sound.on, "volume": self.sound.vol, "mascot": self.mascot.mode,
+                          "assist": self.assist})
         save_conf(self.conf)
+
+    @property
+    def skill_ready(self):
+        return self.assist and self.gauge >= GAUGE_MAX
 
     def say(self, msg, sec=1.8):
         self.toast = (msg, time.time() + sec)
@@ -961,7 +997,7 @@ class App:
     def mascot_state(self):
         now = time.time()
         g = self.game
-        if not g.can_move() and self.gauge < GAUGE_MAX:
+        if not g.can_move() and not self.skill_ready:
             return "sad"
         if now < self.happy_until:
             return "happy"
@@ -985,7 +1021,8 @@ class App:
         d.text((bx, BY + 13), str(max(self.best, self.game.score)), fill=ACC, font=self.font_bs)
         # キャラ
         my = BY + 37
-        img.paste(m := self.mascot.render(self.mascot_state(), time.time() - self.t0), (x0, my), m)
+        if self.mascot.visible:
+            img.paste(m := self.mascot.render(self.mascot_state(), time.time() - self.t0), (x0, my), m)
         # 傾きメーター (小さい六角形)
         cx, cy, rr = x0 + 85, my + 20, 17
         on = self.tilt_on and self.imu.ok and self.tilt.cal
@@ -1018,6 +1055,9 @@ class App:
             d.text((cx + 8, my + 44), "戻して", fill=(200, 120, 60), font=self.font_s)
         # スキル: ゲージ + 単語
         gy = BY + 101
+        if not self.assist:
+            d.text((x0, gy + 8), "お助けスキル なし", fill=(80, 84, 96), font=self.font_s)
+            return d
         full = self.gauge >= GAUGE_MAX
         d.rounded_rectangle((x0, gy, x1, gy + 5), 2, fill=(40, 40, 46))
         w = int((x1 - x0) * min(1.0, self.gauge / GAUGE_MAX))
@@ -1053,14 +1093,14 @@ class App:
         if not self.draw_toast(d):
             st = f"MAX {self.game.max_tile()}"
             d.text((LCD_W - 4 - self.font_t.getlength(st), 3), st, fill=SUB, font=self.font_t)
-            if self.gauge >= GAUGE_MAX and not self.pick:
+            if self.skill_ready and not self.pick:
                 s = "スキル準備OK! 単語を打つ"
                 d.text((14 + int(self.font_bs.getlength("HEXA 2048")), 3), s, fill=ACC if int(time.time() * 3) % 2 else (255, 230, 170), font=self.font_t)
         d.rectangle((0, LCD_H - BOT_H, LCD_W, LCD_H), fill=(0, 0, 0))
         if self.pick:
             hint = "選んで ENTER (傾き/FXZC で移動)  ESC:やめる"
         else:
-            hint = "SPC:水平 U:戻す N:新規 G:校正 S:感度 V:音 ESC:終了"
+            hint = "ENTER:設定 SPC:水平 U:戻す N:新規 ESC:終了"
         d.text((4, LCD_H - BOT_H + 2), hint, fill=(210, 210, 210), font=self.font_s)
         return img
 
@@ -1090,7 +1130,7 @@ class App:
         img.paste(Image.blend(reg, ov, 0.78), (BX, BY))
         d = ImageDraw.Draw(img)
         cx = BX + BOARD_PX / 2
-        if self.gauge >= GAUGE_MAX:
+        if self.skill_ready:
             rows = [("ピンチ!", self.font, ACC), ("スキルで逆転", self.font, FG)]
             sub = "単語を打つ"
         else:
@@ -1117,12 +1157,13 @@ class App:
         vals = [self.game.b[r][c] for r, c in anim["merged"]]
         if vals:
             self.sound.merge(vals)
+        if vals and self.assist:
             before = self.gauge
             self.gauge = min(GAUGE_MAX, self.gauge + sum(int(math.log2(v)) for v in vals))
-            big = max(vals)
-            self.happy_until = time.time() + (2.0 if big >= 128 else 0.9)
             if before < GAUGE_MAX <= self.gauge:
                 self.say("ゲージ満タン! WIPE/BOMB/SWAP を打て", 3)
+        if vals:
+            self.happy_until = time.time() + (2.0 if max(vals) >= 128 else 0.9)
         self.animate(anim)
         self.best = max(self.best, self.game.score)
         if anim.get("just_won"):
@@ -1134,14 +1175,14 @@ class App:
 
     def check_over(self):
         over = not self.game.can_move()
-        if over and not self.was_over and self.gauge < GAUGE_MAX:
+        if over and not self.was_over and not self.skill_ready:
             self.sound.over()
         self.was_over = over
 
     # ---- スキル
     def type_letter(self, ch):
         """スキルの単語入力。使ったら True (ほかの機能のキーとしては使わない)"""
-        if self.pick or self.gauge < GAUGE_MAX:
+        if self.pick or not self.skill_ready:
             return False
         if self.typed and time.time() - self.typed_t > 3.0:
             self.typed = ""
@@ -1291,6 +1332,136 @@ class App:
                 self.keys.flush(0.1)
                 return kind == "ACT" and val == "ENTER"
 
+    # ---- 設定
+    def cycle_mascot(self, step):
+        ms = self.mascot.modes()
+        cur = self.mascot.mode if self.mascot.mode in ms else "bot"
+        self.mascot.mode = ms[(ms.index(cur) + step) % len(ms)]
+
+    def setting_rows(self):
+        """(キー, 名前, 今の値, 説明)"""
+        imu_ok = self.imu.ok
+        return [
+            ("sound", "音", "ON" if self.sound.on else "OFF", "合体・スキル・詰みの効果音"),
+            ("vol", "音量", f"{self.sound.vol}%", "←→ で変える。変えると試しに鳴る"),
+            ("mascot", "キャラ", self.mascot.label(),
+             "右に出るキャラ" if self.mascot.png else
+             "右に出るキャラ。ゴマエビちゃんは絵 (assets/mascot) を置くと選べる"),
+            ("assist", "お助けスキル", "有り" if self.assist else "無し",
+             "無しにするとゲージとスキルが出ない。ふつうの 2048"),
+            ("tilt", "傾き操作", ("ON" if self.tilt_on else "OFF") if imu_ok else "IMU なし",
+             "OFF にするとキーだけで動かす"),
+            ("sens", "傾き感度", f"{SENS[self.tilt.sens][0]} {SENS[self.tilt.sens][1]}°", "何度傾けたら1手動くか"),
+            ("cal", "傾きの校正", "ENTER で開始", "持ち方を変えた時や、向きがずれる時に"),
+        ]
+
+    def change_setting(self, key, step):
+        if key == "sound":
+            self.sound.on = not self.sound.on
+            if self.sound.on:
+                self.sound.merge([8])
+        elif key == "vol":
+            self.sound.vol = max(10, min(100, self.sound.vol + 10 * step))
+            was, self.sound.on = self.sound.on, True
+            self.sound.merge([16])
+            self.sound.on = was
+        elif key == "mascot":
+            self.cycle_mascot(step)
+            self.happy_until = time.time() + 1.2
+        elif key == "assist":
+            self.assist = not self.assist
+            self.pick, self.typed = None, ""
+        elif key == "tilt" and self.imu.ok:
+            self.tilt_on = not self.tilt_on
+            self.tilt.armed = False
+            if self.tilt_on and not self.tilt.cal:
+                self.calibrate()
+        elif key == "sens":
+            self.tilt.sens = (self.tilt.sens + step) % len(SENS)
+        elif key == "cal":
+            self.calibrate()
+        self.save()
+
+    def wrap(self, text, font, width):
+        lines, cur = [], ""
+        for ch in text:
+            if font.getlength(cur + ch) > width:
+                lines.append(cur)
+                cur = ch.lstrip()
+            else:
+                cur += ch
+        return lines + ([cur] if cur else [])
+
+    def draw_settings(self, sel):
+        img = Image.blend(self.bg, Image.new("RGB", self.bg.size), 0.55)
+        d = ImageDraw.Draw(img)
+        rows = self.setting_rows()
+        lx0, lx1, rh = 6, 204, 18
+        for i, (key, name, val, _) in enumerate(rows):
+            y = BY + 2 + i * rh
+            on = i == sel
+            if on:
+                d.rounded_rectangle((lx0, y, lx1, y + rh - 2), 5, fill=(60, 40, 12), outline=ACC)
+            d.text((lx0 + 6, y + 2), f"{i + 1} {name}", fill=FG if on else SUB, font=self.font_t)
+            vx = lx0 + 92
+            if key == "vol":
+                bw = 60
+                d.rectangle((vx, y + 6, vx + bw, y + 10), fill=(44, 46, 54))
+                d.rectangle((vx, y + 6, vx + int(bw * self.sound.vol / 100), y + 10),
+                            fill=ACC if self.sound.on else (110, 116, 130))
+                d.text((vx + bw + 5, y + 2), val, fill=FG if on else SUB, font=self.font_s)
+            else:
+                vc = ACC if on else FG
+                if key == "cal":
+                    vc = ACC if on else (110, 116, 130)
+                d.text((vx, y + 2), f"< {val} >" if on and key != "cal" else val, fill=vc, font=self.font_t)
+        # 右: キャラのプレビューと説明
+        rx = lx1 + 8
+        if self.mascot.visible:
+            st = "happy" if time.time() < self.happy_until else "idle"
+            m = self.mascot.render(st, time.time() - self.t0)
+            img.paste(m, (rx + (LCD_W - 4 - rx - MASC) // 2, BY + 2), m)
+        else:
+            d.text((rx + 22, BY + 26), "キャラなし", fill=(90, 96, 110), font=self.font_s)
+        desc = rows[sel][3]
+        for i, line in enumerate(self.wrap(desc, self.font_s, LCD_W - 6 - rx)[:5]):
+            d.text((rx, BY + 66 + i * 13), line, fill=SUB, font=self.font_s)
+        d.rectangle((0, 0, LCD_W, TOP_H - 1), fill=(0, 0, 0))
+        d.text((5, 1), "HEXA 2048", fill=ACC, font=self.font_bs)
+        if not self.draw_toast(d):
+            d.text((14 + int(self.font_bs.getlength("HEXA 2048")), 3), "設定", fill=FG, font=self.font_t)
+        d.rectangle((0, LCD_H - BOT_H, LCD_W, LCD_H), fill=(0, 0, 0))
+        d.text((4, LCD_H - BOT_H + 2), "↑↓:選ぶ ←→/ENTER:変える 1-7:直接 ESC:戻る",
+               fill=(210, 210, 210), font=self.font_s)
+        return img
+
+    def settings(self):
+        sel = getattr(self, "_set_sel", 0)
+        self.keys.flush(0.15)
+        while True:
+            n = len(self.setting_rows())
+            self.fb.show(self.draw_settings(sel))
+            for kind, val in self.keys.poll(0.05):
+                key = self.setting_rows()[sel][0]
+                if kind == "ACT" and val in ("ESC", "BS", "TAB"):
+                    self._set_sel = sel
+                    self.keys.flush(0.1)
+                    return
+                if kind == "ACT" and val == "UP":
+                    sel = (sel - 1) % n
+                elif kind == "ACT" and val == "DOWN":
+                    sel = (sel + 1) % n
+                elif kind == "ACT" and val in ("LEFT", "RIGHT"):
+                    if key != "cal":
+                        self.change_setting(key, -1 if val == "LEFT" else 1)
+                elif kind == "ACT" and val in ("ENTER", "SPACE"):
+                    self.change_setting(key, 1)
+                elif kind == "CHAR" and val in "1234567"[:n]:
+                    sel = int(val) - 1
+                elif kind == "CHAR" and val == "q":
+                    self._set_sel = sel
+                    return
+
     # ---- ループ
     def handle(self, kind, val):
         """キー1つ。終了なら理由の文字列を返す"""
@@ -1311,6 +1482,8 @@ class App:
                 return "ESC"
         elif kind == "ACT" and val in ("UP", "DOWN", "LEFT", "RIGHT"):
             self.do_move(val)
+        elif kind == "ACT" and val in ("ENTER", "TAB"):
+            self.settings()
         elif kind == "ACT" and val == "BS":
             self.typed = ""
         elif (kind == "ACT" and val == "SPACE") or (kind == "CHAR" and val == "0"):
@@ -1348,9 +1521,8 @@ class App:
                 self.sound.merge([8])
             self.save()
         elif kind == "CHAR" and val == "k":
-            if self.mascot.png:
-                self.mascot.use_png = not self.mascot.use_png
-                self.save()
+            self.cycle_mascot(1)
+            self.save()
         elif kind == "CHAR" and val == "q":
             self.save()
             return "q"
@@ -1513,14 +1685,20 @@ def run_sim(outdir):
                (0.1, A("ENTER")), (0.1, A("DOWN")), (0.2, ("SNAP", "12_swap_pick.png")), (0.1, A("ENTER")),
                (0.3, ("SNAP", "13_swap_done.png")),
                (0.1, ("CALL", fill))] + word("WIX") + [(0.2, ("SNAP", "14_miss.png"))] + word("WIPE") + [
-               (0.3, ("SNAP", "15_wipe.png"))]
+               (0.3, ("SNAP", "15_wipe.png")),
+               (0.1, A("ENTER")), (0.3, ("SNAP", "18_settings.png")),
+               (0.1, A("DOWN")), (0.1, A("RIGHT")), (0.1, A("RIGHT")), (0.3, ("SNAP", "19_volume.png")),
+               (0.1, A("DOWN")), (0.1, A("RIGHT")), (0.3, ("SNAP", "20_mascot_none.png")),
+               (0.1, A("DOWN")), (0.1, A("ENTER")), (0.3, ("SNAP", "21_assist_off.png")),
+               (0.1, A("ESC")), (0.3, ("SNAP", "22_main_plain.png"))]
     keys = SimKeys(script, fb, imu)
     app = App(fb, keys, imu)
     ref.append(app)
     app.sleep = lambda s: None
     app.run()
     g = app.game
-    print("sim ok, score", g.score, "max", g.max_tile())
+    print("sim ok, score", g.score, "max", g.max_tile(), "vol", app.sound.vol, "mascot", app.mascot.mode,
+          "assist", app.assist)
     g.b = [[2, 4, 2, 4], [4, 2, 4, 2], [2, 4, 2, 4], [4, 2, 4, 1024]]
     g.anim = None
     app.gauge = 40
